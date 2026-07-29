@@ -1,0 +1,23 @@
+name: forteresse
+
+services:
+  forteresse:
+    build: .
+    image: forteresse-bot:latest
+    container_name: forteresse-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      FORTERESSE_DB_PATH: /data/forteresse.sqlite3
+    volumes:
+      - forteresse-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  forteresse-data:
+    name: forteresse-data

@@ -1,0 +1,103 @@
+name: Déploiement
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploiement-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Déployer sur Debian
+    runs-on: [self-hosted, linux]
+    environment: production
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/forteresse' }}
+      COMPOSE_PROJECT: forteresse
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Synchroniser le code vers ${{ vars.DEPLOY_DIR || '/opt/forteresse' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEPLOY_DIR"
+          # --delete pour ne pas laisser traîner de fichier supprimé du dépôt,
+          # mais on protège le .env et les données locales.
+          rsync -a --delete \
+            --exclude '.git' \
+            --exclude '.env' \
+            --exclude 'data' \
+            ./ "$DEPLOY_DIR/"
+
+      - name: Écrire le .env depuis les secrets et variables GitHub
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          CR_API_TOKEN: ${{ secrets.CR_API_TOKEN }}
+          DISCORD_GUILD_ID: ${{ vars.DISCORD_GUILD_ID }}
+          CLAN_TAG: ${{ vars.CLAN_TAG }}
+          BOOTSTRAP_ADMIN_IDS: ${{ vars.BOOTSTRAP_ADMIN_IDS }}
+          CR_USE_PROXY: ${{ vars.CR_USE_PROXY || 'true' }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DISCORD_TOKEN" ] || [ -z "$CR_API_TOKEN" ]; then
+            echo "::error::Les secrets DISCORD_TOKEN et CR_API_TOKEN doivent être définis (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          umask 077
+          {
+            printf 'DISCORD_TOKEN=%s\n' "$DISCORD_TOKEN"
+            printf 'CR_API_TOKEN=%s\n' "$CR_API_TOKEN"
+            printf 'DISCORD_GUILD_ID=%s\n' "$DISCORD_GUILD_ID"
+            printf 'CLAN_TAG=%s\n' "$CLAN_TAG"
+            printf 'BOOTSTRAP_ADMIN_IDS=%s\n' "$BOOTSTRAP_ADMIN_IDS"
+            printf 'CR_USE_PROXY=%s\n' "$CR_USE_PROXY"
+            printf 'LOG_LEVEL=%s\n' "$LOG_LEVEL"
+          } > "$DEPLOY_DIR/.env"
+          chmod 600 "$DEPLOY_DIR/.env"
+          echo "Écrit $DEPLOY_DIR/.env ($(wc -l < "$DEPLOY_DIR/.env") lignes, permissions $(stat -c %a "$DEPLOY_DIR/.env"))"
+
+      - name: Construire et relancer le conteneur
+        working-directory: ${{ vars.DEPLOY_DIR || '/opt/forteresse' }}
+        run: docker compose up -d --build --remove-orphans
+
+      - name: Attendre que le bot soit connecté à Discord
+        working-directory: ${{ vars.DEPLOY_DIR || '/opt/forteresse' }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            state=$(docker inspect --format '{{.State.Status}}' forteresse-bot 2>/dev/null || echo absent)
+            health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}aucun{{end}}' forteresse-bot 2>/dev/null || echo aucun)
+            echo "tentative $attempt/30 — état=$state santé=$health"
+            if [ "$health" = "healthy" ]; then
+              echo "✅ Bot connecté et opérationnel."
+              exit 0
+            fi
+            if [ "$state" = "exited" ] || [ "$state" = "dead" ]; then
+              echo "::error::Le conteneur s'est arrêté pendant le démarrage."
+              break
+            fi
+            sleep 5
+          done
+          echo "::error::Le bot n'est pas devenu sain en 150 s. Journaux :"
+          docker compose logs --tail=80
+          exit 1
+
+      - name: Nettoyer les images orphelines
+        if: always()
+        run: docker image prune -f
+
+      - name: Journaux en cas d'échec
+        if: failure()
+        working-directory: ${{ vars.DEPLOY_DIR || '/opt/forteresse' }}
+        run: docker compose logs --tail=120 || true

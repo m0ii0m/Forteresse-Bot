@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Image et tests hors ligne
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Construire l'image
+        run: docker build -t forteresse-bot:ci .
+
+      - name: Tests hors ligne (ni Discord ni API Clash Royale)
+        run: docker run --rm -e PYTHONIOENCODING=utf-8 forteresse-bot:ci python tests/smoke_test.py
+
+      - name: Vérifier que le démarrage échoue proprement sans configuration
+        run: |
+          set +e
+          output=$(docker run --rm forteresse-bot:ci 2>&1)
+          code=$?
+          set -e
+          echo "$output"
+          if [ "$code" -ne 2 ]; then
+            echo "::error::code de sortie attendu 2 (configuration invalide), obtenu $code"
+            exit 1
+          fi
+          echo "$output" | grep -q "DISCORD_TOKEN est obligatoire"
